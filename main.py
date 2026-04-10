@@ -1197,11 +1197,30 @@ def list_photo_folders(request: Request, _auth=Depends(require_api_key)):
     return folders
 
 
+_FOLDER_NAME_RE = re.compile(r"[a-zA-Z0-9_\- ]+")
+_MEDIA_ROOTS    = {BASE_DIR.resolve(), PHOTOS_DIR.resolve(), VIDEOS_DIR.resolve()}
+
+
+def photo_folder_path(folder_name: str) -> Path:
+    """Validate an album name and return its path as a direct child of PHOTOS_DIR.
+
+    Rejects names outside the allowed pattern ("." / ".." / empty / slashes)
+    and any name that resolves to a media root (e.g. whitespace-only names,
+    which Windows strips) so delete/rename can never hit the photos root.
+    """
+    if not _FOLDER_NAME_RE.fullmatch(folder_name or "") or not folder_name.strip():
+        raise HTTPException(status_code=400, detail="Invalid folder name.")
+    folder = safe_join(PHOTOS_DIR, folder_name)
+    if folder in _MEDIA_ROOTS or folder.parent != PHOTOS_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Invalid folder name.")
+    return folder
+
+
 @app.post("/folders/photos/{folder_name}", tags=["folders"], status_code=201)
 def create_folder(folder_name: str, _auth=Depends(require_api_key)):
     if not re.match(r"^[a-zA-Z0-9_\- ]+$", folder_name):
         raise HTTPException(status_code=400, detail="Folder name contains invalid characters.")
-    folder = safe_join(PHOTOS_DIR, folder_name)
+    folder = photo_folder_path(folder_name)
     if folder.exists():
         raise HTTPException(status_code=409, detail="Folder already exists.")
     folder.mkdir(parents=True)
@@ -1210,10 +1229,8 @@ def create_folder(folder_name: str, _auth=Depends(require_api_key)):
 
 @app.put("/folders/photos/{old_name}", tags=["folders"])
 def rename_folder(old_name: str, payload: RenameRequest, _auth=Depends(require_api_key)):
-    if not re.match(r"^[a-zA-Z0-9_\- ]+$", payload.new_name):
-        raise HTTPException(status_code=400, detail="Invalid folder name.")
-    source = safe_join(PHOTOS_DIR, old_name)
-    target = safe_join(PHOTOS_DIR, payload.new_name)
+    source = photo_folder_path(old_name)
+    target = photo_folder_path(payload.new_name)
     if not source.exists() or not source.is_dir():
         raise HTTPException(status_code=404, detail="Source folder not found.")
     if target.exists():
@@ -1230,7 +1247,7 @@ def rename_folder(old_name: str, payload: RenameRequest, _auth=Depends(require_a
 
 @app.delete("/folders/photos/{folder_name}", tags=["folders"])
 def delete_folder(folder_name: str, _auth=Depends(require_api_key)):
-    folder = safe_join(PHOTOS_DIR, folder_name)
+    folder = photo_folder_path(folder_name)
     if not folder.exists() or not folder.is_dir():
         raise HTTPException(status_code=404, detail="Folder not found.")
     shutil.rmtree(folder)
