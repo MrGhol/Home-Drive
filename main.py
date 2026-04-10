@@ -1446,60 +1446,9 @@ def search(request: Request, q: Optional[str] = "", skip: int = 0, limit: int = 
 # Routes – thumbnails
 # ──────────────────────────────────────────────────────────────────────────────
 
-@app.get("/thumbnail/{file_path:path}", tags=["thumbnails"])
-async def thumbnail_image(
-    file_path: str,
-    request: Request,
-    _auth=Depends(require_api_key),
-):
-    rate_limit(request)
-    target = ensure_in_base(file_path)
-    if not target.exists() or not target.is_file():
-        raise HTTPException(status_code=404, detail="File not found.")
-
-    thumb     = get_thumb_path(file_path)
-    src_mtime = target.stat().st_mtime
-
-    # Fast path: cached thumbnail exists and is newer than the source.
-    # Validate it fully (im.load(), not just exists()) — the 5 broken images
-    # are likely already cached as invalid files that pass exists() but fail
-    # in the browser.  An invalid cache entry is evicted and regenerated.
-    if thumb.exists() and thumb.stat().st_mtime >= src_mtime:
-        if _validate_webp(thumb):
-            return _safe_file_response(thumb, "image/webp")
-        else:
-            print(f"[Thumbnail] evicting invalid cached thumb for {target.name}")
-            thumb.unlink(missing_ok=True)
-
-    # Slow path: acquire a per-thumbnail asyncio.Lock so that if multiple
-    # requests arrive simultaneously for the same image, only ONE actually
-    # runs the generator; the others wait and then hit the fast path above.
-    cache_key = hash_for(file_path)
-    if cache_key not in _thumb_locks:
-        _thumb_locks[cache_key] = asyncio.Lock()
-    lock = _thumb_locks[cache_key]
-
-    async with lock:
-        # Re-check inside the lock – a previous waiter may have just written it.
-        if thumb.exists() and thumb.stat().st_mtime >= src_mtime:
-            return _safe_file_response(thumb, "image/webp")
-        try:
-            await run_in_threadpool(_generate_image_thumb_sync, target, thumb)
-        except Exception as exc:
-            # _generate_image_thumb_sync already tries Pillow → ffmpeg → identity
-            # placeholder.  If it still raises, generate the identity thumb directly.
-            thumb.unlink(missing_ok=True)
-            print(f"[Thumbnail] unexpected error for {target.name}: {exc} – using identity thumb")
-            try:
-                await run_in_threadpool(_generate_identity_thumb, target, thumb)
-            except Exception:
-                pass  # identity generation is pure Pillow drawing, should never fail
-        finally:
-            _thumb_locks.pop(cache_key, None)
-
-    return _safe_file_response(thumb, "image/webp")
-
-
+# Registered before the generic /thumbnail/{file_path:path} route: Starlette
+# matches routes in order, so the generic one would otherwise capture
+# /thumbnail/video/... and look for a file under BASE_DIR/video/.
 @app.get("/thumbnail/video/{file_path:path}", tags=["thumbnails"])
 async def thumbnail_video(
     file_path: str,
@@ -1648,6 +1597,60 @@ async def thumbnail_video(
             _thumb_locks.pop(cache_key, None)
         else:
             _thumb_locks.pop(cache_key, None)  # success path cleanup
+
+    return _safe_file_response(thumb, "image/webp")
+
+
+@app.get("/thumbnail/{file_path:path}", tags=["thumbnails"])
+async def thumbnail_image(
+    file_path: str,
+    request: Request,
+    _auth=Depends(require_api_key),
+):
+    rate_limit(request)
+    target = ensure_in_base(file_path)
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found.")
+
+    thumb     = get_thumb_path(file_path)
+    src_mtime = target.stat().st_mtime
+
+    # Fast path: cached thumbnail exists and is newer than the source.
+    # Validate it fully (im.load(), not just exists()) — the 5 broken images
+    # are likely already cached as invalid files that pass exists() but fail
+    # in the browser.  An invalid cache entry is evicted and regenerated.
+    if thumb.exists() and thumb.stat().st_mtime >= src_mtime:
+        if _validate_webp(thumb):
+            return _safe_file_response(thumb, "image/webp")
+        else:
+            print(f"[Thumbnail] evicting invalid cached thumb for {target.name}")
+            thumb.unlink(missing_ok=True)
+
+    # Slow path: acquire a per-thumbnail asyncio.Lock so that if multiple
+    # requests arrive simultaneously for the same image, only ONE actually
+    # runs the generator; the others wait and then hit the fast path above.
+    cache_key = hash_for(file_path)
+    if cache_key not in _thumb_locks:
+        _thumb_locks[cache_key] = asyncio.Lock()
+    lock = _thumb_locks[cache_key]
+
+    async with lock:
+        # Re-check inside the lock – a previous waiter may have just written it.
+        if thumb.exists() and thumb.stat().st_mtime >= src_mtime:
+            return _safe_file_response(thumb, "image/webp")
+        try:
+            await run_in_threadpool(_generate_image_thumb_sync, target, thumb)
+        except Exception as exc:
+            # _generate_image_thumb_sync already tries Pillow → ffmpeg → identity
+            # placeholder.  If it still raises, generate the identity thumb directly.
+            thumb.unlink(missing_ok=True)
+            print(f"[Thumbnail] unexpected error for {target.name}: {exc} – using identity thumb")
+            try:
+                await run_in_threadpool(_generate_identity_thumb, target, thumb)
+            except Exception:
+                pass  # identity generation is pure Pillow drawing, should never fail
+        finally:
+            _thumb_locks.pop(cache_key, None)
 
     return _safe_file_response(thumb, "image/webp")
 
