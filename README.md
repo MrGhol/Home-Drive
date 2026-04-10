@@ -1,113 +1,217 @@
 # Home Drive
 
-Personal LAN media server for photos and videos. Runs entirely on your local network, serves a fast web gallery, and includes a native Android client that can auto-discover the server via mDNS.
+**A self-hosted photo and video server for your home network, with a FastAPI backend, a browser gallery and a native Android client that finds the server on its own via mDNS.**
 
-## What This Project Does
-- Hosts a private photo and video library on your LAN
-- Serves a responsive web gallery with search, folders, upload, and a viewer
-- Provides a REST API for uploads, browsing, thumbnails, and streaming
-- Auto-advertises on the network so the Android app can find it
+<!-- demo GIF here -->
 
-## Stack
-- Backend: FastAPI + Uvicorn
-- Media: Pillow (images), ffmpeg (optional video thumbnails), aiofiles
-- Discovery: Zeroconf (mDNS)
-- Frontend: Plain HTML/CSS/JS in `web/index.html`
-- Android: Java + Retrofit + Glide + ExoPlayer
+Home Drive keeps your media on a machine you own. A Python server indexes a `media/` folder, generates thumbnails and streams video with HTTP range requests. An Android app (Java) discovers the server on the LAN, then lets you browse, view, upload and auto-back-up photos without any cloud service.
 
-## Quick Start (Server)
-### 1) Install dependencies
+---
+
+## Features
+
+### Backend (`main.py`, FastAPI)
+- **REST API with 19 endpoints** for folders, file listing, search, thumbnails, streaming, upload and delete. Interactive docs are served at `/docs`.
+- **mDNS / Zeroconf advertising**: on startup the server registers a `_http._tcp.local.` service with TXT records (`name`, `version`, `api`, `server_id`) and unregisters it on shutdown. A persistent UUID in `server_id.txt` lets clients recognise the same server across IP changes.
+- **HTTP range streaming** (`GET /media/{path}`): parses `Range: bytes=start-end` and suffix ranges, returns `206 Partial Content` with `Content-Range`, streams 1 MiB chunks asynchronously (`aiofiles`), and returns `416` for unsatisfiable ranges. Video players can therefore seek without downloading the whole file.
+- **Image thumbnails with fallbacks**: 320×320 WebP thumbnails, cached in `media/.thumbs/`, keyed by a SHA-1 hash of the path and regenerated when the source changes. Damaged or unusual files go through a fallback chain: full decode, half-resolution decode, JPEG draft-mode decode, a byte scan for the JPEG start-of-image marker, and an ffmpeg decode. If all of them fail, the server draws a placeholder tile with the file's extension and name. EXIF orientation is applied, and HEIC/HEIF is supported through `pillow-heif`.
+- **Concurrency-safe thumbnail cache**: a per-file `asyncio.Lock` stops two requests from generating the same thumbnail at once. Writes are atomic (temp file, then rename). Cached files are fully decoded before they are served, and corrupt ones are evicted.
+- **Video thumbnails with ffmpeg**: four strategies, from a frame at 0.5 s with autorotate down to an MJPEG fallback for old ffmpeg builds. A semaphore allows at most 2 ffmpeg processes at a time.
+- **In-memory search index**: substring search on file names. The index is built at startup, updated incrementally on upload, delete and rename, and fully rebuilt every 60 s to pick up changes made outside the API.
+- **EXIF capture dates**: `DateTimeOriginal` is extracted and cached per folder in `.metadata.json`.
+- **Upload validation**: uploads are streamed to disk with size caps (200 MB per photo, 500 MB per video). Filenames are sanitised, and photos are checked with Pillow and videos with `ffprobe` when it is installed. Name conflicts are resolved automatically (`name_1.jpg`), or the file is replaced with `?overwrite=true`.
+- **Basic hardening**: an optional API key (`X-API-KEY` header or `?api_key=`), a per-IP sliding-window rate limit (2000 requests / 30 s) on read endpoints, path-traversal checks on file paths, CORS closed by default, and a decompression-bomb limit (200 MP by default).
+
+### Web gallery (`web/index.html`)
+- A single-file HTML/CSS/JS gallery served at `/web/`, with no build step.
+- Folder grid with rename and delete, lazy-loaded thumbnails (IntersectionObserver), a video list, search, upload, a full-screen viewer with previous/next and download, and a dark/light theme.
+
+### Android client (`Android/`, Java)
+- **Server discovery** with Android `NsdManager` (mDNS). Results are filtered on the server's TXT records. You can also enter an IP manually and check it against `/health`.
+- **Tabs**: Media (a timeline grouped by date, with pinch-to-change grid density), Albums (folder browser), Search and Settings.
+- **Viewer**: a swipeable full-screen viewer (ViewPager2) with zoomable photos (PhotoView) and video playback through Media3/ExoPlayer, with selectable playback speed (0.5x to 2x). It also offers share, delete and file info.
+- **Multi-select** in albums, with share, download and delete actions.
+- **Upload**: pick a file, choose a target album, and resolve name conflicts with Rename, Overwrite or Skip.
+- **Auto-backup**: a WorkManager job runs every hour. It uploads new `DCIM/Camera` photos and videos to an `AutoBackup` album, at most 10 per run, with optional Wi-Fi-only and charging-only conditions.
+- The API key is stored in app preferences and added to API calls. Warnings appear when a cleartext `http://` URL is not a private or LAN address.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph LAN
+        A[Android app<br/>Retrofit · Glide · ExoPlayer · WorkManager]
+        W[Browser<br/>web/index.html]
+        subgraph Server[Home Drive server · FastAPI + Uvicorn]
+            API[REST API]
+            IDX[(In-memory<br/>search index)]
+            TH[Thumbnail pipeline<br/>Pillow → ffmpeg → placeholder]
+            ST[Range streaming<br/>206 Partial Content]
+            MD[Zeroconf mDNS<br/>_http._tcp]
+        end
+        FS[(media/<br/>photos · videos · .thumbs)]
+    end
+    MD -- advertise --> A
+    A -- "GET /health, REST, multipart upload" --> API
+    W -- REST --> API
+    API --> IDX
+    API --> TH --> FS
+    API --> ST --> FS
+```
+
+1. When the server starts, it clears stale placeholder thumbnails, builds the search index and registers the mDNS service.
+2. The Android app browses `_http._tcp`, resolves the service, checks the TXT records and confirms the server with `GET /health`.
+3. Lists and searches return JSON, and the client loads `/thumbnail/...` for grids and `/media/...` for full-size viewing and streaming.
+
+---
+
+## API overview
+
+All endpoints except `/`, `/health` and `/docs` require the API key when `MEDIA_API_KEY` is set. The full schema is at `http://<server>:8000/docs`.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/` | Server info and feature list |
+| GET | `/health` | Discovery handshake: name, version, `server_id`, LAN IP |
+| GET | `/folders/photos` | Photo albums with file count, size and preview |
+| POST | `/folders/photos/{name}` | Create an album |
+| PUT | `/folders/photos/{name}` | Rename an album (`{"new_name": "..."}`) |
+| DELETE | `/folders/photos/{name}` | Delete an album |
+| GET | `/folders/browse?path=` | Hierarchical browse: subfolders and files |
+| GET | `/files/photos/{name}?skip=&limit=` | Paginated photos with EXIF date (limit ≤ 200) |
+| GET | `/files/videos?skip=&limit=` | Paginated videos |
+| GET | `/search?q=&skip=&limit=` | File-name search |
+| GET | `/thumbnail/{path}` | WebP thumbnail (cached) |
+| GET | `/thumbnail/video/{path}` | Video thumbnail via ffmpeg |
+| GET | `/media/{path}` | Original file, with HTTP range support |
+| POST | `/upload/photos/{name}?overwrite=` | Multipart photo upload |
+| POST | `/upload/videos?overwrite=` | Multipart video upload |
+| DELETE | `/files/{path}` | Delete a file and its thumbnail |
+| GET | `/open/{path}` | Minimal HTML preview page |
+| GET / DELETE | `/debug/thumbnail/{path}` | Inspect or reset a cached thumbnail |
+
+Accepted upload types: images `jpeg, png, webp, gif, heic, heif` (and other `image/*` that Pillow can open); videos `mp4, mov, mkv, webm, avi` (and other `video/*`).
+
+---
+
+## Tech stack
+
+| Layer | Technologies |
+|---|---|
+| Backend | Python 3.9+, FastAPI, Uvicorn, Pydantic, aiofiles, python-multipart |
+| Media | Pillow, pillow-heif, ffmpeg/ffprobe (optional) |
+| Discovery | zeroconf (server), Android NsdManager (client) |
+| Web UI | Plain HTML/CSS/JavaScript |
+| Android | Java 11, minSdk 30 / targetSdk 36, Retrofit 2 + OkHttp, Gson, Glide, PhotoView, AndroidX Media3 (ExoPlayer), WorkManager, Material Components, ViewBinding |
+
+---
+
+## Getting started
+
+### 1. Run the server
+
 ```bash
+git clone https://github.com/MrGhol/Home-Drive.git
+cd Home-Drive
+
+python -m venv .venv
+# Windows: .venv\Scripts\activate   |   macOS/Linux: source .venv/bin/activate
 pip install fastapi uvicorn pillow aiofiles python-multipart zeroconf pillow-heif
+
+# optional, for video thumbnails and video validation: install ffmpeg and put it on PATH
+
+python -m uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
-Optional (video thumbnails):
-```bash
-# install ffmpeg and ensure it is on PATH
-```
+Start the server from the repository root, because `web/` and `server_id.txt` are resolved relative to the working directory. Media is stored in `./media` unless `MEDIA_DIR` is set. On first start the server creates `media/photos`, `media/videos` and `media/.thumbs`.
 
-### 2) Run
-```bash
-python -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
-```
+- Web gallery: `http://<server-ip>:8000/web/`
+- API docs: `http://<server-ip>:8000/docs`
 
-### 3) Run (multiple workers)
-```bash
-uvicorn main:app --host 0.0.0.0 --port 8000 --workers 4
-```
+### 2. Configuration (environment variables)
 
-### 4) Open the web UI
-- Browse to `http://<server-ip>:8000/web/`
-- The app will use the current origin as the API base URL
+| Variable | Default | Effect |
+|---|---|---|
+| `MEDIA_DIR` | `./media` | Media root |
+| `MEDIA_API_KEY` | unset | Turns on API-key protection |
+| `PORT` | `8000` | Port advertised over mDNS. Pass the same value to `--port` |
+| `SERVER_NAME` | `HomeDrive` | Name advertised over mDNS |
+| `CORS_ALLOW_ORIGINS` | unset (no cross-origin) | Comma-separated allowed origins |
+| `MAX_IMAGE_PIXELS` | `200000000` | Pillow decompression-bomb limit (`0` turns it off) |
 
-## Configuration
-Environment variables:
-- `MEDIA_API_KEY`: Enables simple API key protection
-- `PORT`: Overrides the default port (8000)
-- `SERVER_NAME`: Sets the advertised server name for mDNS
+### 3. Build the Android app
 
-If `MEDIA_API_KEY` is set, all API calls require `X-API-KEY` header (or `?api_key=`).
+1. Open the `Android/` folder in Android Studio. The project uses Gradle 9.2.1 and AGP 9.0.1, and the device needs Android 11 (API 30) or later.
+2. Run the app on a phone that is on the same Wi-Fi network as the server.
+3. Pick the discovered server, or enter `http://<server-ip>:8000` and, if you set one, the API key.
 
-## Media Storage Layout
+### Media layout
+
 ```
 media/
-  photos/
-    <folder name>/
-      image1.jpg
-      image2.webp
-  videos/
-    clip1.mp4
-  .thumbs/
-    <hash>.webp
+├── photos/
+│   └── <album>/
+│       ├── IMG_0001.jpg
+│       └── .metadata.json   # cached EXIF dates
+├── videos/
+│   └── clip.mp4
+└── .thumbs/
+    └── <sha1>.webp          # generated thumbnails
 ```
 
-## Key Features
-- Folder management (create, rename, delete)
-- Paginated listing and filename search
-- Image and video thumbnail generation with cache validation
-- Range-based streaming for efficient video playback
-- EXIF date extraction and per-folder metadata cache
-- Simple rate limiting and path traversal protection
+---
 
-## API Overview
-Primary endpoints (see FastAPI docs at `/docs` when the server is running):
-- `GET /health`
-- `GET /folders/photos`
-- `GET /folders/browse?path=...`
-- `GET /files/photos/{folder}`
-- `GET /files/videos`
-- `GET /search?q=...`
-- `GET /thumbnail/{file_path}`
-- `GET /media/{file_path}`
-- `POST /upload/photos/{folder}`
-- `POST /upload/videos`
-- `DELETE /files/{file_path}`
+## Project structure
 
-## Android Client
-The Android app lives in `Android/` and includes:
-- mDNS discovery + manual IP configuration
-- Photo and video browsing with a full-screen viewer
-- Uploads with conflict handling
-- Background upload and auto-backup workers
+```
+Home-Drive/
+├── main.py                 # FastAPI server: API, thumbnails, streaming, index, mDNS
+├── web/index.html          # Single-file web gallery
+├── media/                  # Runtime media root (contents git-ignored)
+└── Android/                # Android Studio project
+    └── app/src/main/java/com/example/homeserver/
+        ├── MainActivity.java          # Bottom navigation + drawer host
+        ├── ConnectionFragment.java    # Discovery list + manual connect
+        ├── DiscoveryManager.java      # NsdManager mDNS discovery
+        ├── TimelineFragment.java      # Date-grouped media timeline
+        ├── PhotosFragment.java        # Album browser + multi-select
+        ├── SearchFragment.java
+        ├── ViewerFragment.java        # Photo/video viewer (ExoPlayer)
+        ├── UploadFragment.java        # Upload with conflict resolution
+        ├── SettingsFragment.java      # Server, API key, auto-backup settings
+        ├── AutoBackupWorker.java      # Hourly WorkManager camera backup
+        ├── NetworkUtils.java          # Private/LAN address checks
+        └── data/                      # Retrofit API, client, models
+```
 
-Notes:
-- The app expects the server on the same LAN.
-- The API key, if configured, is passed automatically.
-- Some caching scaffolding exists (Room) but is not fully wired into the UI.
+---
 
-## Project Structure
-- `main.py`: FastAPI server and media logic
-- `web/index.html`: Web gallery UI
-- `Android/`: Native Android client
-- `media/`: Local media storage and thumbnails
-- `server_id.txt`: Persisted server UUID for discovery and reconnection
+## Security notes
 
-## Security Notes
-This project is designed for trusted local networks. If you expose it outside your LAN, consider:
-- Enabling `MEDIA_API_KEY`
-- Restricting CORS origins
-- Putting it behind a reverse proxy with TLS and auth
+Home Drive is built for a **trusted home LAN**. It uses plain HTTP, and the Android app allows cleartext traffic. If you need access from outside your network, put it behind a VPN or a TLS reverse proxy and set `MEDIA_API_KEY`. Do not expose port 8000 directly to the internet.
+
+---
+
+## Known issues and roadmap
+
+Known issues:
+- When `MEDIA_API_KEY` is set, `<img>`/`<video>` tags in the web UI and Glide/ExoPlayer on Android do not send the key, so thumbnails and playback fail. Only JSON API calls carry it.
+- The search index, rate limiter and thumbnail locks live in process memory. Run a single Uvicorn worker, because several workers would each keep their own state and each try to register mDNS.
+- `GET /search` with an empty query ignores `limit` and returns the whole index.
+- There are no automated tests yet. The Android test folders contain only the default templates.
+
+Roadmap:
+- [x] Fix thumbnail route order and album-name validation on delete/rename.
+- [ ] Add a pytest suite (range parsing, path traversal, upload limits).
+- [ ] Token- or signed-URL authentication that also works for image and video tags.
+- [ ] `requirements.txt` / `pyproject.toml` and a Dockerfile.
+- [ ] Split `main.py` into modules (routes, thumbnails, index, discovery).
+- [ ] Offline cache on Android and resumable or chunked uploads.
+
+---
 
 ## License
 
-MIT License
+Released under the [MIT License](LICENSE).
