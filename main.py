@@ -48,6 +48,7 @@ from typing import Dict, List, Optional, Tuple
 # ──────────────────────────────────────────────
 import aiofiles
 from fastapi import (
+    APIRouter,
     BackgroundTasks,
     Depends,
     FastAPI,
@@ -108,6 +109,9 @@ logger = logging.getLogger("homedrive")
 
 # Optional API key (set MEDIA_API_KEY env var to enable)
 API_KEY: Optional[str] = os.environ.get("MEDIA_API_KEY") or None
+
+# Diagnostic /debug/* endpoints are only registered when HOMEDRIVE_DEBUG=1
+DEBUG_ENDPOINTS = os.environ.get("HOMEDRIVE_DEBUG", "").strip().lower() in ("1", "true", "yes")
 
 # Web UI session cookie (browsers cannot attach headers to <img>/<video>)
 SESSION_COOKIE = "homedrive_session"
@@ -333,6 +337,8 @@ async def lifespan(_app: FastAPI):
             "can reach this server can browse, upload and delete media."
         )
         print("[Home Drive] WARNING: API key protection is DISABLED (set MEDIA_API_KEY to enable).")
+    if DEBUG_ENDPOINTS:
+        print("[Home Drive] HOMEDRIVE_DEBUG is set – /debug/* endpoints are enabled.")
 
     # mDNS registration runs in a thread (zeroconf does blocking I/O)
     await run_in_threadpool(_register_mdns)
@@ -1087,10 +1093,13 @@ class RenameRequest(BaseModel):
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Routes – thumbnail debug  (diagnose the 5 broken images)
+# Routes – thumbnail debug  (only when HOMEDRIVE_DEBUG=1)
 # ──────────────────────────────────────────────────────────────────────────────
 
-@app.get("/debug/thumbnail/{file_path:path}", tags=["debug"])
+debug_router = APIRouter(prefix="/debug", tags=["debug"])
+
+
+@debug_router.get("/thumbnail/{file_path:path}")
 async def debug_thumbnail(file_path: str, _auth=Depends(require_api_key)):
     """Inspect the cached thumbnail for any file and return a full diagnosis.
 
@@ -1171,7 +1180,7 @@ async def debug_thumbnail(file_path: str, _auth=Depends(require_api_key)):
     return info
 
 
-@app.delete("/debug/thumbnail/{file_path:path}", tags=["debug"])
+@debug_router.delete("/thumbnail/{file_path:path}")
 def debug_thumbnail_reset(file_path: str, _auth=Depends(require_api_key)):
     """Delete the cached thumbnail for a file so it will be regenerated fresh."""
     thumb = get_thumb_path(file_path)
@@ -1182,6 +1191,10 @@ def debug_thumbnail_reset(file_path: str, _auth=Depends(require_api_key)):
         "thumb_deleted": existed,
         "message": "Thumbnail cache cleared. Next GET /thumbnail/… will regenerate it.",
     }
+
+
+if DEBUG_ENDPOINTS:
+    app.include_router(debug_router)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
