@@ -15,8 +15,9 @@ Optional:
 Run (development):
     python -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 
-Run (production):
-    uvicorn main:app --host 0.0.0.0 --port 8000 --workers 4
+Run (production – keep a single worker: index, rate limits and locks are
+in-memory, and each worker would register its own mDNS service):
+    uvicorn main:app --host 0.0.0.0 --port 8000
 """
 
 # ──────────────────────────────────────────────
