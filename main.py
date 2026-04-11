@@ -121,6 +121,10 @@ SESSION_TTL    = 30 * 24 * 3600   # seconds
 RATE_LIMIT  = 2000   # max requests
 RATE_WINDOW = 30     # seconds
 
+# Stricter limit for write endpoints (upload, folder/file changes, login)
+WRITE_RATE_LIMIT  = int(os.environ.get("WRITE_RATE_LIMIT", 120))   # max requests
+WRITE_RATE_WINDOW = 60                                             # seconds
+
 # Upload limits
 MAX_PHOTO_BYTES = 200 * 1024 * 1024   # 200 MB
 MAX_VIDEO_BYTES = 500 * 1024 * 1024   # 500 MB
@@ -412,8 +416,9 @@ _thumb_locks: Dict[str, asyncio.Lock] = {}
 # any LAN server; raise it if your machine has spare cores to spare.
 FFMPEG_SEMAPHORE = asyncio.Semaphore(2)
 
-# Rate limiter: { ip: [timestamp, ...] }
+# Rate limiters: { ip: [timestamp, ...] }
 _ip_counters: Dict[str, List[float]] = {}
+_write_ip_counters: Dict[str, List[float]] = {}
 
 # Simple file-name index for fast search  { relative_path_str: { name, size, mtime, mime } }
 _search_index: Dict[str, dict] = {}
@@ -474,6 +479,17 @@ def require_api_key(request: Request) -> bool:
 
 
 def rate_limit(request: Request) -> None:
+    """General per-IP limit applied to read endpoints."""
+    _check_rate(_ip_counters, request, RATE_LIMIT, RATE_WINDOW)
+
+
+def write_rate_limit(request: Request) -> None:
+    """Stricter per-IP limit for endpoints that modify data."""
+    _check_rate(_write_ip_counters, request, WRITE_RATE_LIMIT, WRITE_RATE_WINDOW)
+
+
+def _check_rate(counters: Dict[str, List[float]], request: Request,
+                limit: int, window: int) -> None:
     """Simple sliding-window rate limiter stored in process memory.
 
     On every call:
@@ -482,13 +498,13 @@ def rate_limit(request: Request) -> None:
     3. Periodically sweep the whole dict to remove buckets that went empty
        after trimming (prevents unbounded growth from many distinct IPs).
     """
-    ip     = request.client.host
+    ip     = request.client.host if request.client else "unknown"
     now    = time.monotonic()
-    cutoff = now - RATE_WINDOW
+    cutoff = now - window
 
-    bucket = _ip_counters.get(ip)
+    bucket = counters.get(ip)
     if bucket is None:
-        _ip_counters[ip] = [now]
+        counters[ip] = [now]
         return
 
     # Trim stale entries in-place on every single call
@@ -496,20 +512,20 @@ def rate_limit(request: Request) -> None:
 
     # If the bucket drained to empty (IP was idle), evict it right now.
     if not bucket:
-        del _ip_counters[ip]
-        _ip_counters[ip] = [now]
+        del counters[ip]
+        counters[ip] = [now]
         return
 
-    if len(bucket) >= RATE_LIMIT:
+    if len(bucket) >= limit:
         raise HTTPException(status_code=429, detail="Too many requests – slow down.")
     bucket.append(now)
 
     # Sweep dead IPs periodically (every ~200 requests across all IPs)
     # Using modulo on total dict size is cheap and avoids a counter variable.
-    if len(_ip_counters) % 200 == 0:
-        dead = [k for k, v in _ip_counters.items() if not v]
+    if len(counters) % 200 == 0:
+        dead = [k for k, v in counters.items() if not v]
         for k in dead:
-            del _ip_counters[k]
+            del counters[k]
 
 
 def iso_ts(path: Path) -> str:
@@ -1236,7 +1252,7 @@ class LoginRequest(BaseModel):
 def login(payload: LoginRequest, request: Request, response: Response):
     """Exchange the API key for an HttpOnly session cookie (used by the web UI,
     whose <img>/<video> requests cannot carry an X-Api-Key header)."""
-    rate_limit(request)
+    write_rate_limit(request)
     if not API_KEY:
         return {"auth": "disabled"}
     if not _key_matches(payload.key):
@@ -1317,7 +1333,7 @@ def photo_folder_path(folder_name: str) -> Path:
 
 
 @app.post("/folders/photos/{folder_name}", tags=["folders"], status_code=201)
-def create_folder(folder_name: str, _auth=Depends(require_api_key)):
+def create_folder(folder_name: str, _auth=Depends(require_api_key), _rl=Depends(write_rate_limit)):
     if not re.match(r"^[a-zA-Z0-9_\- ]+$", folder_name):
         raise HTTPException(status_code=400, detail="Folder name contains invalid characters.")
     folder = photo_folder_path(folder_name)
@@ -1328,7 +1344,7 @@ def create_folder(folder_name: str, _auth=Depends(require_api_key)):
 
 
 @app.put("/folders/photos/{old_name}", tags=["folders"])
-def rename_folder(old_name: str, payload: RenameRequest, _auth=Depends(require_api_key)):
+def rename_folder(old_name: str, payload: RenameRequest, _auth=Depends(require_api_key), _rl=Depends(write_rate_limit)):
     source = photo_folder_path(old_name)
     target = photo_folder_path(payload.new_name)
     if not source.exists() or not source.is_dir():
@@ -1346,7 +1362,7 @@ def rename_folder(old_name: str, payload: RenameRequest, _auth=Depends(require_a
 
 
 @app.delete("/folders/photos/{folder_name}", tags=["folders"])
-def delete_folder(folder_name: str, _auth=Depends(require_api_key)):
+def delete_folder(folder_name: str, _auth=Depends(require_api_key), _rl=Depends(write_rate_limit)):
     folder = photo_folder_path(folder_name)
     if not folder.exists() or not folder.is_dir():
         raise HTTPException(status_code=404, detail="Folder not found.")
@@ -1851,6 +1867,7 @@ async def upload_photo(
     file: UploadFile = File(...),
     overwrite: bool = False,
     _auth=Depends(require_api_key),
+    _rl=Depends(write_rate_limit),
 ):
     # Validate declared MIME (fast, client-supplied)
     declared_mime = (file.content_type or "").split(";")[0].strip().lower()
@@ -1903,6 +1920,7 @@ async def upload_video(
     file: UploadFile = File(...),
     overwrite: bool = False,
     _auth=Depends(require_api_key),
+    _rl=Depends(write_rate_limit),
 ):
     declared_mime = (file.content_type or "").split(";")[0].strip().lower()
     if declared_mime not in ALLOWED_VIDEO_MIMES and not declared_mime.startswith("video/"):
@@ -1946,7 +1964,7 @@ async def upload_video(
 # ──────────────────────────────────────────────────────────────────────────────
 
 @app.delete("/files/{file_path:path}", tags=["files"])
-def delete_file(file_path: str, _auth=Depends(require_api_key)):
+def delete_file(file_path: str, _auth=Depends(require_api_key), _rl=Depends(write_rate_limit)):
     target = ensure_in_base(file_path)
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="File not found.")
