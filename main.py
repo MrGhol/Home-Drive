@@ -1445,11 +1445,12 @@ def browse(path: str = "", request: Request = None, _auth=Depends(require_api_ke
 
         return {"folders": folders, "files": files}
 
-    except Exception as exc:
-        import traceback
-        print(f"[Browse] ERROR on path '{path}': {exc}")
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(exc))
+    except HTTPException:
+        raise
+    except Exception:
+        # Details stay in the server log; clients get a generic message.
+        logger.exception("Browse failed for path %r", path)
+        raise HTTPException(status_code=500, detail="Could not list folder.")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -2025,6 +2026,6 @@ def not_found(_req, _exc):
 
 
 @app.exception_handler(500)
-def server_error(_req, exc):
-    print(f"[ERROR] {exc}")
+def server_error(req, exc):
+    logger.error("Unhandled error on %s %s", req.method, req.url.path, exc_info=exc)
     return JSONResponse(status_code=500, content={"error": "server error"})
