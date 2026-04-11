@@ -129,6 +129,10 @@ WRITE_RATE_WINDOW = 60                                             # seconds
 MAX_PHOTO_BYTES = 200 * 1024 * 1024   # 200 MB
 MAX_VIDEO_BYTES = 500 * 1024 * 1024   # 500 MB
 
+# Search results per request
+SEARCH_DEFAULT_LIMIT = 50
+SEARCH_MAX_LIMIT     = 200
+
 # Thumbnails
 THUMB_SIZE  = (320, 320)
 CHUNK_SIZE  = 1024 * 1024   # 1 MiB streaming chunks
@@ -1539,22 +1543,19 @@ def list_videos(
 # ──────────────────────────────────────────────────────────────────────────────
 
 @app.get("/search", tags=["search"])
-def search(request: Request, q: Optional[str] = "", skip: int = 0, limit: int = 100, _auth=Depends(require_api_key)):
+def search(request: Request, q: Optional[str] = "", skip: int = 0, limit: int = SEARCH_DEFAULT_LIMIT,
+           _auth=Depends(require_api_key)):
+    """Case-insensitive filename search.  An empty query returns no results
+    (it never dumps the whole index); `limit` is capped at SEARCH_MAX_LIMIT."""
     rate_limit(request)
     skip  = max(skip, 0)
-    limit = max(1, min(limit, 200))
+    limit = max(1, min(limit, SEARCH_MAX_LIMIT))
     pattern = (q or "").strip().lower()
-    index   = get_index()
     if not pattern:
-        hits = list(index.values())
-    else:
-        hits = [v for v in index.values() if pattern in v["name"].lower()]
+        return {"total": 0, "skip": skip, "limit": limit, "files": []}
+
+    hits = [v for v in get_index().values() if pattern in v["name"].lower()]
     hits.sort(key=lambda x: x["mtime"], reverse=True)
-
-    if not pattern:
-        files = hits[skip:]
-        return {"total": len(hits), "skip": skip, "limit": len(files), "files": files}
-
     return {"total": len(hits), "skip": skip, "limit": limit, "files": hits[skip: skip + limit]}
 
 
