@@ -404,7 +404,7 @@
         <button class="icon" id="btnVideos" title="Show videos">🎬 Videos</button>
         <button class="icon" id="btnFolders" title="Show folders">🗂️ Folders</button>
         <button class="icon" id="toggleTheme" title="Toggle theme">🌗</button>
-        <button class="icon" id="setKey" title="Set API key">🔑</button>
+        <button class="icon" id="setKey" title="Log in with API key">🔑</button>
       </div>
     </div>
   </header>
@@ -448,7 +448,8 @@
     /*
       Supercool frontend JS
       - auto-detect API origin, fallback to given LAN IP
-      - supports API key stored in localStorage (X-API-KEY)
+      - API key login via POST /auth/login → HttpOnly session cookie
+        (so <img>/<video> requests are authenticated too)
       - uses thumbnail endpoint when available
       - lazy-load via IntersectionObserver
       - folder -> media navigation + breadcrumb
@@ -473,24 +474,46 @@
     let currentList = []; // array of file objects shown (for modal navigation)
     let currentIndex = 0;
     let thumbnailsSupported = true; // we'll assume backend supports /thumbnail/
-    let apiKey = localStorage.getItem("MEDIA_API_KEY") || null;
+    // Older versions kept the raw key in localStorage; the session cookie replaces it.
+    localStorage.removeItem("MEDIA_API_KEY");
 
     // helper: smart encode of relpath preserving slashes
     function encodeRel(rel) {
       return rel.split("/").map(encodeURIComponent).join("/");
     }
 
-    function headers() {
-      const h = { "Accept": "application/json" };
-      if (apiKey) h["X-API-KEY"] = apiKey;
-      return h;
+    /* auth: the server sets an HttpOnly session cookie on login */
+    async function login() {
+      const k = prompt("Enter the server API key (MEDIA_API_KEY):");
+      if (!k) return false;
+      try {
+        const res = await fetch(API + "/auth/login", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ key: k })
+        });
+        if (res.ok) return true;
+        alert(res.status === 401 ? "Invalid API key" : `Login failed (${res.status})`);
+      } catch (e) {
+        alert("Network error");
+      }
+      return false;
+    }
+
+    // fetch wrapper: on 401, ask for the key once and retry
+    async function apiFetch(path, opts = {}) {
+      const doFetch = () => fetch(API + path, { credentials: "same-origin", ...opts });
+      let res = await doFetch();
+      if (res.status === 401 && await login()) res = await doFetch();
+      return res;
     }
 
     async function apiGET(path) {
       try {
-        const res = await fetch(API + path, { headers: headers() });
+        const res = await apiFetch(path, { headers: { "Accept": "application/json" } });
         if (res.status === 401) {
-          statusText.textContent = "401 Unauthorized — set API key (🔑)";
+          statusText.textContent = "401 Unauthorized — log in with the API key (🔑)";
           return { __error: 401 };
         }
         if (!res.ok) {
@@ -539,11 +562,8 @@
         }
 
         try {
-          await fetch(API + endpoint, {
-            method: "POST",
-            headers: apiKey ? { "X-API-KEY": apiKey } : {},
-            body: formData
-          });
+          const res = await apiFetch(endpoint, { method: "POST", body: formData });
+          if (!res.ok) console.warn("Upload failed", file.name, res.status);
         } catch (e) {
           console.error("Upload error", e);
         }
@@ -568,13 +588,13 @@
     document.getElementById("btnFolders").onclick = () => { loadFolders(); };
     document.getElementById("btnVideos").onclick = () => { loadVideos(); };
     document.getElementById("toggleTheme").onclick = () => { document.body.classList.toggle("light"); };
-    document.getElementById("setKey").onclick = () => {
-      const k = prompt("Set MEDIA API KEY (leave empty to clear):", apiKey || "");
-      if (k === null) return;
-      apiKey = k || null;
-      if (apiKey) localStorage.setItem("MEDIA_API_KEY", apiKey);
-      else localStorage.removeItem("MEDIA_API_KEY");
-      alert(apiKey ? "Saved API key" : "Cleared API key");
+    document.getElementById("setKey").onclick = async () => {
+      if (await login()) {
+        loadFolders();
+      } else if (confirm("Log out of this browser session?")) {
+        await fetch(API + "/auth/logout", { method: "POST", credentials: "same-origin" });
+        loadFolders();
+      }
     }
 
     /* lazy image loader */
@@ -646,9 +666,9 @@
       if (!newName || newName === oldName) return;
 
       try {
-        const res = await fetch(`${API}/folders/photos/${encodeURIComponent(oldName)}`, {
+        const res = await apiFetch(`/folders/photos/${encodeURIComponent(oldName)}`, {
           method: "PUT",
-          headers: { "Content-Type": "application/json", ...headers() },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ new_name: newName })
         });
         if (res.ok) {
@@ -668,9 +688,8 @@
       if (!confirm(`Are you sure you want to permanently delete folder "${folderName}" and ALL its contents?`)) return;
 
       try {
-        const res = await fetch(`${API}/folders/photos/${encodeURIComponent(folderName)}`, {
-          method: "DELETE",
-          headers: headers()
+        const res = await apiFetch(`/folders/photos/${encodeURIComponent(folderName)}`, {
+          method: "DELETE"
         });
         if (res.ok) {
           loadFolders();
