@@ -1,0 +1,12 @@
+# Home Drive backend (versions verified with Python 3.14)
+fastapi==0.129.0
+starlette==0.52.1
+pydantic==2.12.5
+uvicorn==0.41.0
+python-multipart==0.0.22
+aiofiles==25.1.0
+pillow==12.1.1
+zeroconf==0.148.0
+
+# Optional: HEIC/HEIF thumbnails (the server runs without it)
+pillow-heif==1.2.1

@@ -5,7 +5,7 @@ A self-hosted, offline-first media server for photos and videos.
 Designed for both web (web/index.html) and a future native Android client.
 
 Dependencies:
-    pip install fastapi uvicorn pillow aiofiles python-multipart zeroconf pillow-heif
+    pip install -r requirements.txt
 
 Optional:
     - ffmpeg on PATH  → enables video thumbnail generation
