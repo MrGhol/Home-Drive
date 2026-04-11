@@ -9,7 +9,8 @@ Dependencies:
 
 Optional:
     - ffmpeg on PATH  → enables video thumbnail generation
-    - MEDIA_API_KEY env var → enables simple API-key protection
+    - MEDIA_API_KEY env var → enables API-key protection (X-Api-Key header,
+      or a session cookie obtained from POST /auth/login for the web UI)
 
 Run (development):
     python -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
@@ -23,11 +24,14 @@ Run (production):
 # ──────────────────────────────────────────────
 import asyncio
 import hashlib
+import hmac
 import html
 import json
+import logging
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -100,8 +104,14 @@ THUMB_DIR  = BASE_DIR / ".thumbs"
 for _p in (BASE_DIR, PHOTOS_DIR, VIDEOS_DIR, THUMB_DIR):
     _p.mkdir(parents=True, exist_ok=True)
 
+logger = logging.getLogger("homedrive")
+
 # Optional API key (set MEDIA_API_KEY env var to enable)
-API_KEY: Optional[str] = os.environ.get("MEDIA_API_KEY")
+API_KEY: Optional[str] = os.environ.get("MEDIA_API_KEY") or None
+
+# Web UI session cookie (browsers cannot attach headers to <img>/<video>)
+SESSION_COOKIE = "homedrive_session"
+SESSION_TTL    = 30 * 24 * 3600   # seconds
 
 # Rate limiting  (per IP)
 RATE_LIMIT  = 2000   # max requests
@@ -318,7 +328,11 @@ async def lifespan(_app: FastAPI):
     if API_KEY:
         print("[Home Drive] API key protection is ENABLED.")
     else:
-        print("[Home Drive] API key protection is DISABLED (set MEDIA_API_KEY to enable).")
+        logger.warning(
+            "MEDIA_API_KEY is not set – API key protection is DISABLED. Anyone who "
+            "can reach this server can browse, upload and delete media."
+        )
+        print("[Home Drive] WARNING: API key protection is DISABLED (set MEDIA_API_KEY to enable).")
 
     # mDNS registration runs in a thread (zeroconf does blocking I/O)
     await run_in_threadpool(_register_mdns)
@@ -405,14 +419,52 @@ INDEX_TTL = 60.0   # seconds before a full rebuild
 # Utility helpers
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _key_matches(candidate: Optional[str]) -> bool:
+    """Constant-time comparison against the configured API key."""
+    if not API_KEY or not candidate:
+        return False
+    return secrets.compare_digest(candidate.encode(), API_KEY.encode())
+
+
+def _session_signature(expires: int) -> str:
+    return hmac.new(
+        API_KEY.encode(), f"homedrive-session:{expires}".encode(), hashlib.sha256
+    ).hexdigest()
+
+
+def make_session_token() -> str:
+    """Stateless session token "<expiry>.<hmac>" signed with the API key.
+
+    Works across multiple workers and is invalidated by changing MEDIA_API_KEY.
+    """
+    expires = int(time.time()) + SESSION_TTL
+    return f"{expires}.{_session_signature(expires)}"
+
+
+def _session_valid(token: Optional[str]) -> bool:
+    if not API_KEY or not token:
+        return False
+    try:
+        exp_str, sig = token.split(".", 1)
+        expires = int(exp_str)
+    except ValueError:
+        return False
+    if expires < time.time():
+        return False
+    return secrets.compare_digest(sig.encode(), _session_signature(expires).encode())
+
+
 def require_api_key(request: Request) -> bool:
-    """FastAPI dependency – validates X-Api-Key header or ?api_key= param."""
+    """FastAPI dependency – accepts the X-Api-Key header or a valid session
+    cookie issued by POST /auth/login.  Query-string keys are not accepted
+    (they leak into access logs and browser history)."""
     if not API_KEY:
         return True
-    key = request.headers.get("x-api-key") or request.query_params.get("api_key")
-    if key != API_KEY:
-        raise HTTPException(status_code=401, detail="Missing or invalid API key")
-    return True
+    if _key_matches(request.headers.get("x-api-key")):
+        return True
+    if _session_valid(request.cookies.get(SESSION_COOKIE)):
+        return True
+    raise HTTPException(status_code=401, detail="Missing or invalid API key")
 
 
 def rate_limit(request: Request) -> None:
@@ -1157,6 +1209,41 @@ def home():
 
 # NOTE: /health is defined earlier in the "discovery" section and returns full
 #       server identity info used by the Android auto-discovery flow.
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Routes – web UI login (session cookie)
+# ──────────────────────────────────────────────────────────────────────────────
+
+class LoginRequest(BaseModel):
+    key: str
+
+
+@app.post("/auth/login", tags=["auth"])
+def login(payload: LoginRequest, request: Request, response: Response):
+    """Exchange the API key for an HttpOnly session cookie (used by the web UI,
+    whose <img>/<video> requests cannot carry an X-Api-Key header)."""
+    rate_limit(request)
+    if not API_KEY:
+        return {"auth": "disabled"}
+    if not _key_matches(payload.key):
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    response.set_cookie(
+        SESSION_COOKIE,
+        make_session_token(),
+        max_age=SESSION_TTL,
+        httponly=True,
+        samesite="strict",
+        secure=request.url.scheme == "https",
+        path="/",
+    )
+    return {"auth": "ok"}
+
+
+@app.post("/auth/logout", tags=["auth"])
+def logout(response: Response):
+    response.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="strict")
+    return {"auth": "logged_out"}
 
 
 # ──────────────────────────────────────────────────────────────────────────────
