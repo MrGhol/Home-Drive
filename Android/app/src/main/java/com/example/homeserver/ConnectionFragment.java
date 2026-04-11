@@ -17,6 +17,7 @@ import androidx.fragment.app.Fragment;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
+import com.example.homeserver.data.api.ApiKeyStore;
 import com.example.homeserver.data.api.RetrofitClient;
 import com.example.homeserver.data.models.ServerInfo;
 import com.example.homeserver.databinding.FragmentConnectionBinding;
@@ -35,7 +36,6 @@ public class ConnectionFragment extends Fragment {
     private DiscoveredServiceAdapter discoveryAdapter;
     private static final String PREFS_NAME = "HomeServerPrefs";
     private static final String KEY_IP = "server_ip";
-    private static final String KEY_API_KEY = "api_key";
     private static final String KEY_SERVER_ID = "server_id";
 
     public enum ConnectionState {
@@ -120,7 +120,8 @@ public class ConnectionFragment extends Fragment {
         
         // Temporarily set IP in prefs for Retrofit client to use it
         SharedPreferences prefs = requireActivity().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        prefs.edit().putString(KEY_IP, ip).putString(KEY_API_KEY, apiKey).apply();
+        prefs.edit().putString(KEY_IP, ip).apply();
+        ApiKeyStore.set(requireContext(), apiKey);
         RetrofitClient.resetClient();
 
         RetrofitClient.getApiService(requireContext()).getHealth().enqueue(new Callback<ServerInfo>() {
@@ -164,7 +165,7 @@ public class ConnectionFragment extends Fragment {
     private void loadStoredConfig() {
         SharedPreferences prefs = requireActivity().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         binding.ipInput.setText(prefs.getString(KEY_IP, ""));
-        binding.apiKeyInput.setText(prefs.getString(KEY_API_KEY, ""));
+        binding.apiKeyInput.setText(ApiKeyStore.get(requireContext()));
     }
 
     @Override

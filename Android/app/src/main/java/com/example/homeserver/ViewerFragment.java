@@ -56,7 +56,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import okhttp3.OkHttpClient;
 import okhttp3.ResponseBody;
 import retrofit2.Call;
 import retrofit2.Callback;
@@ -307,8 +306,9 @@ public class ViewerFragment extends Fragment implements ViewerAdapter.OnPhotoInt
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .build();
 
-        OkHttpClient okHttpClient = new OkHttpClient.Builder().build();
-        HttpDataSource.Factory httpDataSourceFactory = new OkHttpDataSource.Factory(okHttpClient);
+        // Shared client adds the API key header to every media request
+        HttpDataSource.Factory httpDataSourceFactory =
+                new OkHttpDataSource.Factory(RetrofitClient.getHttpClient(requireContext()));
         DefaultDataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(requireContext(), httpDataSourceFactory);
 
         player = new ExoPlayer.Builder(requireContext())

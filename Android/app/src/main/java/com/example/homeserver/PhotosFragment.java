@@ -32,6 +32,7 @@ import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.bumptech.glide.Glide;
+import com.example.homeserver.data.api.ApiKeyStore;
 import com.example.homeserver.data.api.ApiService;
 import com.example.homeserver.data.api.RetrofitClient;
 import com.example.homeserver.data.models.MediaFile;
@@ -473,19 +474,15 @@ public class PhotosFragment extends Fragment {
         ArrayList<String> urls = new ArrayList<>();
         SharedPreferences prefs = requireContext().getSharedPreferences("HomeServerPrefs", Context.MODE_PRIVATE);
         String baseUrl = prefs.getString("server_ip", "");
-        String apiKey = prefs.getString("api_key", "");
         if (baseUrl.isEmpty()) {
             Toast.makeText(getContext(), "Server IP not configured", Toast.LENGTH_SHORT).show();
             return;
         }
-        
+
+        // Links never embed the API key; recipients need their own access.
         for (Object item : selected) {
             if (item instanceof MediaFile) {
                 String url = baseUrl + (baseUrl.endsWith("/") ? "" : "/") + "media/" + ((MediaFile) item).getRelpath();
-                if (apiKey != null && !apiKey.isEmpty()) {
-                    String sep = url.contains("?") ? "&" : "?";
-                    url = url + sep + "api_key=" + Uri.encode(apiKey);
-                }
                 urls.add(url);
             }
         }
@@ -502,7 +499,7 @@ public class PhotosFragment extends Fragment {
     private void downloadItems(Set<Object> selected) {
         SharedPreferences prefs = requireContext().getSharedPreferences("HomeServerPrefs", Context.MODE_PRIVATE);
         String baseUrl = prefs.getString("server_ip", "");
-        String apiKey = prefs.getString("api_key", "");
+        String apiKey = ApiKeyStore.get(requireContext());
         if (baseUrl.isEmpty()) {
             Toast.makeText(getContext(), "Server IP not configured", Toast.LENGTH_SHORT).show();
             return;
@@ -515,12 +512,11 @@ public class PhotosFragment extends Fragment {
             if (!(item instanceof MediaFile)) continue;
             MediaFile file = (MediaFile) item;
             String url = baseUrl + (baseUrl.endsWith("/") ? "" : "/") + "media/" + file.getRelpath();
-            if (apiKey != null && !apiKey.isEmpty()) {
-                String sep = url.contains("?") ? "&" : "?";
-                url = url + sep + "api_key=" + Uri.encode(apiKey);
-            }
 
             DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+            if (!apiKey.isEmpty()) {
+                request.addRequestHeader(RetrofitClient.API_KEY_HEADER, apiKey);
+            }
             request.setTitle(file.getName());
             if (file.getMime() != null && !file.getMime().isEmpty()) {
                 request.setMimeType(file.getMime());
