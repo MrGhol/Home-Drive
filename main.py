@@ -743,8 +743,17 @@ def _update_metadata_cache_sync(folder: Path, filename: str) -> None:
 #   • once on startup
 #   • after INDEX_TTL seconds (safety net for out-of-band changes)
 
+def rel_posix(path: Path, base: Path = BASE_DIR) -> str:
+    """Relative path of *path* under *base* with forward slashes on every OS.
+
+    API responses and index keys always use "/" so they can be dropped straight
+    into URLs (/media/..., /thumbnail/...) and match the paths clients send back.
+    """
+    return path.relative_to(base).as_posix()
+
+
 def _make_index_entry(p: Path) -> dict:
-    rel = str(p.relative_to(BASE_DIR))
+    rel = rel_posix(p)
     return {
         "name":       p.name,
         "relpath":    rel,
@@ -772,7 +781,7 @@ def _rebuild_index() -> None:
         # Skip any hidden directory segments (e.g., ".thumbs")
         if any(part.startswith(".") for part in rel_path.parts):
             continue
-        rel = str(rel_path)
+        rel = rel_path.as_posix()
         new_index[rel] = _make_index_entry(p)
     _search_index.clear()
     _search_index.update(new_index)
@@ -782,7 +791,7 @@ def _rebuild_index() -> None:
 def _index_add(path: Path) -> None:
     """Add or update a single file – O(1)."""
     if path.exists() and path.is_file() and not path.name.startswith("."):
-        rel = str(path.relative_to(BASE_DIR))
+        rel = rel_posix(path)
         _search_index[rel] = _make_index_entry(path)
 
 
@@ -1409,7 +1418,7 @@ def browse(path: str = "", request: Request = None, _auth=Depends(require_api_ke
             # Resolve item before calling relative_to to prevent ValueError
             try:
                 item_abs = item.resolve()
-                rel      = str(item_abs.relative_to(base_abs)).replace("\\", "/")
+                rel      = rel_posix(item_abs, base_abs)
             except ValueError:
                 continue  # Skip anything that somehow falls outside BASE_DIR
 
@@ -1425,7 +1434,7 @@ def browse(path: str = "", request: Request = None, _auth=Depends(require_api_ke
                         reverse=True,
                     )
                     if imgs:
-                        preview = str(imgs[0].resolve().relative_to(base_abs)).replace("\\", "/")
+                        preview = rel_posix(imgs[0].resolve(), base_abs)
 
                     folders.append({
                         "name":       rel,
@@ -1529,7 +1538,7 @@ def list_videos(
         "files": [
             {
                 "name":       p.name,
-                "relpath":    str(p.relative_to(BASE_DIR)),
+                "relpath":    rel_posix(p),
                 "size_bytes": p.stat().st_size,
                 "size_human": human_size(p.stat().st_size),
                 "mtime":      iso_ts(p),
