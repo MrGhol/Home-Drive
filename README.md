@@ -102,6 +102,7 @@ Accepted upload types: images `jpeg, png, webp, gif, heic, heif` (and other `ima
 - **No key (default)**: if `MEDIA_API_KEY` is unset, every endpoint is open and the server logs a warning at startup. This is meant for a trusted LAN only.
 - **API clients (Android, scripts)**: send `X-Api-Key: <key>` on every request. `?api_key=` in the URL is not accepted, because URLs end up in logs and browser history.
 - **Web UI**: browsers cannot add headers to `<img>`/`<video>` requests, so the page posts the key to `POST /auth/login`. The server answers with an `HttpOnly`, `SameSite=Strict` cookie (`Secure` when served over HTTPS) holding a signed, expiring token (30 days), not the key itself. Changing `MEDIA_API_KEY` invalidates all sessions.
+- **Failed-login throttling**: wrong keys (header or `/auth/login`) and invalid session cookies are counted per IP. After `AUTH_FAIL_LIMIT` different wrong credentials within 5 minutes, every request from that IP that carries a key or cookie gets `429` (with `Retry-After`) until the window expires. Re-sending the same stale cookie counts only once, so an expired browser session does not lock you out.
 
 ```bash
 curl -H "X-Api-Key: $MEDIA_API_KEY" http://<server-ip>:8000/folders/photos
@@ -157,6 +158,7 @@ Run a single Uvicorn worker (no `--workers N`): the search index, rate limiters 
 | `MEDIA_API_KEY` | unset | Turns on API-key protection (header or web session cookie) |
 | `HOMEDRIVE_DEBUG` | unset | `1` registers the `/debug/thumbnail/...` diagnostic endpoints |
 | `WRITE_RATE_LIMIT` | `120` | Write requests (uploads, folder/file changes, login) allowed per IP per 60 s |
+| `AUTH_FAIL_LIMIT` | `10` | Distinct failed keys/cookies per IP within 5 min before authentication is answered with `429` |
 | `PORT` | `8000` | Port advertised over mDNS. Pass the same value to `--port` |
 | `SERVER_NAME` | `HomeDrive` | Name advertised over mDNS |
 | `CORS_ALLOW_ORIGINS` | unset (no cross-origin) | Comma-separated allowed origins |
