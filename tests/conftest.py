@@ -46,6 +46,7 @@ def app_main(monkeypatch):
     monkeypatch.setattr(main, "API_KEY", None)
     main._ip_counters.clear()
     main._write_ip_counters.clear()
+    main._auth_fail_counters.clear()
     main._search_index.clear()
     main._index_built_at = 0.0
     return main

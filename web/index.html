@@ -494,7 +494,9 @@
           body: JSON.stringify({ key: k })
         });
         if (res.ok) return true;
-        alert(res.status === 401 ? "Invalid API key" : `Login failed (${res.status})`);
+        alert(res.status === 401 ? "Invalid API key"
+          : res.status === 429 ? "Too many failed attempts — wait a few minutes and try again"
+          : `Login failed (${res.status})`);
       } catch (e) {
         alert("Network error");
       }

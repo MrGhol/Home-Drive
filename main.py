@@ -126,6 +126,14 @@ RATE_WINDOW = 30     # seconds
 WRITE_RATE_LIMIT  = int(os.environ.get("WRITE_RATE_LIMIT", 120))   # max requests
 WRITE_RATE_WINDOW = 60                                             # seconds
 
+# Failed-authentication throttle (per IP): after AUTH_FAIL_LIMIT distinct wrong
+# keys / session cookies within AUTH_FAIL_WINDOW, every request that presents
+# credentials gets 429 until the window expires.  Repeating the same stale
+# credential (e.g. a browser re-sending an expired cookie for every thumbnail)
+# counts once, so it cannot lock a user out.
+AUTH_FAIL_LIMIT  = int(os.environ.get("AUTH_FAIL_LIMIT", 10))   # distinct failures
+AUTH_FAIL_WINDOW = 300                                           # seconds
+
 # Upload limits
 MAX_PHOTO_BYTES = 200 * 1024 * 1024   # 200 MB
 MAX_VIDEO_BYTES = 500 * 1024 * 1024   # 500 MB
@@ -424,6 +432,8 @@ FFMPEG_SEMAPHORE = asyncio.Semaphore(2)
 # Rate limiters: { ip: [timestamp, ...] }
 _ip_counters: Dict[str, List[float]] = {}
 _write_ip_counters: Dict[str, List[float]] = {}
+# Failed authentications: { ip: { credential_digest: last_seen_timestamp } }
+_auth_fail_counters: Dict[str, Dict[str, float]] = {}
 
 # Simple file-name index for fast search  { relative_path_str: { name, size, mtime, mime } }
 _search_index: Dict[str, dict] = {}
@@ -470,16 +480,69 @@ def _session_valid(token: Optional[str]) -> bool:
     return secrets.compare_digest(sig.encode(), _session_signature(expires).encode())
 
 
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _auth_failures(ip: str) -> Dict[str, float]:
+    """Return the live failure bucket for *ip*, dropping expired entries."""
+    bucket = _auth_fail_counters.get(ip)
+    if bucket is None:
+        return {}
+    cutoff = time.monotonic() - AUTH_FAIL_WINDOW
+    for digest in [d for d, t in bucket.items() if t < cutoff]:
+        del bucket[digest]
+    if not bucket:
+        del _auth_fail_counters[ip]
+        return {}
+    return bucket
+
+
+def _check_auth_throttle(ip: str) -> None:
+    """Reject with 429 while *ip* has too many recent failed authentications."""
+    bucket = _auth_failures(ip)
+    if len(bucket) >= AUTH_FAIL_LIMIT:
+        retry = int(min(bucket.values()) + AUTH_FAIL_WINDOW - time.monotonic()) + 1
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed authentication attempts – try again later.",
+            headers={"Retry-After": str(max(retry, 1))},
+        )
+
+
+def _record_auth_failure(ip: str, kind: str, credential: str) -> None:
+    digest = hashlib.sha256(f"{kind}:{credential}".encode()).hexdigest()
+    _auth_failures(ip)  # trim expired entries first
+    _auth_fail_counters.setdefault(ip, {})[digest] = time.monotonic()
+    # Sweep IPs whose failures have all expired (keeps memory bounded)
+    if len(_auth_fail_counters) % 200 == 0:
+        for other in list(_auth_fail_counters):
+            _auth_failures(other)
+
+
 def require_api_key(request: Request) -> bool:
     """FastAPI dependency – accepts the X-Api-Key header or a valid session
     cookie issued by POST /auth/login.  Query-string keys are not accepted
-    (they leak into access logs and browser history)."""
+    (they leak into access logs and browser history).
+
+    Wrong keys and invalid cookies are counted per IP; once the client has
+    too many recent failures every credentialed request is answered with 429,
+    so the key cannot be brute-forced through the header or the cookie."""
     if not API_KEY:
         return True
-    if _key_matches(request.headers.get("x-api-key")):
+    header = request.headers.get("x-api-key")
+    cookie = request.cookies.get(SESSION_COOKIE)
+    ip     = _client_ip(request)
+    if header or cookie:
+        _check_auth_throttle(ip)
+    if _key_matches(header):
         return True
-    if _session_valid(request.cookies.get(SESSION_COOKIE)):
+    if _session_valid(cookie):
         return True
+    if header:
+        _record_auth_failure(ip, "header", header)
+    if cookie:
+        _record_auth_failure(ip, "cookie", cookie)
     raise HTTPException(status_code=401, detail="Missing or invalid API key")
 
 
@@ -503,7 +566,7 @@ def _check_rate(counters: Dict[str, List[float]], request: Request,
     3. Periodically sweep the whole dict to remove buckets that went empty
        after trimming (prevents unbounded growth from many distinct IPs).
     """
-    ip     = request.client.host if request.client else "unknown"
+    ip     = _client_ip(request)
     now    = time.monotonic()
     cutoff = now - window
 
@@ -1269,8 +1332,12 @@ def login(payload: LoginRequest, request: Request, response: Response):
     write_rate_limit(request)
     if not API_KEY:
         return {"auth": "disabled"}
+    ip = _client_ip(request)
+    _check_auth_throttle(ip)
     if not _key_matches(payload.key):
+        _record_auth_failure(ip, "login", payload.key)
         raise HTTPException(status_code=401, detail="Invalid API key")
+    _auth_fail_counters.pop(ip, None)
     response.set_cookie(
         SESSION_COOKIE,
         make_session_token(),
